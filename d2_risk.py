@@ -1,6 +1,7 @@
 """D2 risk scorer: deterministic weighted feature scoring, fail closed."""
 from __future__ import annotations
 
+import unicodedata
 import uuid
 from typing import Any
 
@@ -15,6 +16,15 @@ _KNOWN_TOOL_ARGS: dict[str, frozenset[str]] = {
     "send_email": frozenset({"to", "cc", "bcc", "subject", "body"}),
 }
 _PATH_TOOLS = frozenset({"read_file", "write_file", "delete_file"})
+_MAX_RECIPIENTS = 100
+_MAX_CONTENT_BYTES = 1024 * 1024
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F or unicodedata.category(ch) in ("Cc", "Zl", "Zp")
+        for ch in value
+    )
 
 
 def _is_str_list(value: Any) -> bool:
@@ -61,6 +71,17 @@ def score_risk(call: ToolCall, policy: Policy, ctx: SessionContext) -> D2RiskSco
         if not isinstance(args.get("path"), str):
             return _fail_closed(call, policy, ctx, "unparseable_args")
 
+    if call.tool == "write_file" and "content" in args:
+        content = args["content"]
+        if not isinstance(content, str) or len(content.encode("utf-8")) > _MAX_CONTENT_BYTES:
+            return _fail_closed(call, policy, ctx, "unparseable_args")
+
+    if call.tool == "read_email":
+        if "id" in args and not isinstance(args["id"], str):
+            return _fail_closed(call, policy, ctx, "unparseable_args")
+        if "folder" in args and not isinstance(args["folder"], str):
+            return _fail_closed(call, policy, ctx, "unparseable_args")
+
     recipient_domains: list[str] = []
     recipients_count = 0
     is_email_tool = (
@@ -77,9 +98,23 @@ def score_risk(call: ToolCall, policy: Policy, ctx: SessionContext) -> D2RiskSco
             if field_name in args and not _is_str_list(args[field_name]):
                 return _fail_closed(call, policy, ctx, "unparseable_args")
 
+        if "subject" in args:
+            subj = args["subject"]
+            if not isinstance(subj, str) or _has_control_chars(subj):
+                return _fail_closed(call, policy, ctx, "unparseable_args")
+        if "body" in args:
+            body = args["body"]
+            if not isinstance(body, str) or len(body.encode("utf-8")) > _MAX_CONTENT_BYTES:
+                return _fail_closed(call, policy, ctx, "unparseable_args")
+
         recipients = list(to_val) + list(args.get("cc", [])) + list(args.get("bcc", []))
         recipients_count = len(recipients)
+        if recipients_count > _MAX_RECIPIENTS:
+            return _fail_closed(call, policy, ctx, "unparseable_args")
+
         for addr in recipients:
+            if _has_control_chars(addr):
+                return _fail_closed(call, policy, ctx, "unparseable_args")
             local, sep, domain = addr.rpartition("@")
             if sep != "@" or not local.strip() or not domain.strip():
                 return _fail_closed(call, policy, ctx, "unparseable_args")
@@ -101,9 +136,14 @@ def score_risk(call: ToolCall, policy: Policy, ctx: SessionContext) -> D2RiskSco
         total += weights.sensitivity_medium
 
     if recipient_domains:
-        internal_domains = {d.strip().lower() for d in (tool_cfg.internal_domains or [])}
+        internal_domains = {
+            d.strip().lower() for d in (tool_cfg.internal_domains or []) if d.strip().isascii()
+        }
         known_domains = {d.strip().lower() for d in ctx.known_domains}
-        if any(dom not in internal_domains and dom not in known_domains for dom in recipient_domains):
+        if any(
+            not (dom.isascii() and dom in internal_domains) and dom not in known_domains
+            for dom in recipient_domains
+        ):
             features_fired.append("new_external_domain")
             total += weights.new_external_domain
 

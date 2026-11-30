@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import json
 import os
+import unicodedata
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, Header, HTTPException, status
+from fastapi import FastAPI, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 
@@ -17,6 +18,15 @@ from pipeline import process_call
 from policy import Policy, load_policy
 from schemas import ToolCall
 from tools import SandboxTools
+
+_MAX_REQUEST_BYTES = 2 * 1024 * 1024
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F or unicodedata.category(ch) in ("Cc", "Zl", "Zp")
+        for ch in value
+    )
 
 
 class ToolCallRequest(BaseModel):
@@ -30,9 +40,9 @@ class ToolCallRequest(BaseModel):
 
     @field_validator("session_id", "idempotency_key", "tool")
     @classmethod
-    def _reject_blank(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("Field must be non-blank")
+    def _reject_blank_or_control(cls, value: str) -> str:
+        if not value.strip() or _has_control_chars(value):
+            raise ValueError("Field must be non-blank and free of control characters")
         return value
 
 
@@ -98,6 +108,30 @@ def create_app() -> FastAPI:
             ledger.close()
 
     fastapi_app = FastAPI(title="Interlock Gateway", lifespan=lifespan)
+
+    @fastapi_app.middleware("http")
+    async def _limit_request_size(request: Request, call_next):
+        cl = request.headers.get("content-length")
+        if cl is not None:
+            try:
+                if int(cl) > _MAX_REQUEST_BYTES:
+                    return JSONResponse(
+                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                        content={"detail": "Request body exceeds 2 MB limit"},
+                    )
+            except ValueError:
+                return JSONResponse(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    content={"detail": "Invalid Content-Length header"},
+                )
+
+        body = await request.body()
+        if len(body) > _MAX_REQUEST_BYTES:
+            return JSONResponse(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                content={"detail": "Request body exceeds 2 MB limit"},
+            )
+        return await call_next(request)
 
     def _require_agent(authorization: Optional[str]) -> str:
         token = _extract_bearer_token(authorization)

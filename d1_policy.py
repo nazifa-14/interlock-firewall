@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import posixpath
+import unicodedata
 import uuid
 from typing import Any
 
@@ -10,14 +11,42 @@ from schemas import D1PolicyVerdict, Method, ToolCall
 
 _PATH_TOOLS = frozenset({"read_file", "write_file", "delete_file"})
 _SEVERITY = {"allow": 0, "needs_approval": 1, "deny": 2}
+_MAX_RECIPIENTS = 100
+_MAX_CONTENT_BYTES = 1024 * 1024
+_RESERVED_WIN_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F or unicodedata.category(ch) in ("Cc", "Zl", "Zp")
+        for ch in value
+    )
+
+
+def _has_invalid_segment(path_str: str) -> bool:
+    for seg in path_str.split("/"):
+        if seg in ("", ".", ".."):
+            continue
+        if seg.endswith(".") or seg.endswith(" "):
+            return True
+        stem = seg.split(".", 1)[0].casefold()
+        if stem in _RESERVED_WIN_NAMES:
+            return True
+    return False
 
 
 def _match_path(path: str, pattern: str) -> bool:
-    """Minimal path matcher: '/**' matches directory itself and descendants; else exact."""
-    if pattern.endswith("/**"):
-        prefix = pattern[:-3]
-        return path == prefix or path.startswith(prefix + "/")
-    return path == pattern
+    """Minimal case-insensitive path matcher: '/**' matches directory and descendants; else exact."""
+    p = path.casefold()
+    pat = pattern.casefold()
+    if pat.endswith("/**"):
+        prefix = pat[:-3]
+        return p == prefix or p.startswith(prefix + "/")
+    return p == pat
 
 
 def _is_str_list(value: Any) -> bool:
@@ -27,12 +56,18 @@ def _is_str_list(value: Any) -> bool:
 def _check_path_rules(
     raw_path: str, tool_cfg: ToolConfig, findings: list[tuple[str, str, str]]
 ) -> None:
-    if "\x00" in raw_path or "\\" in raw_path:
-        findings.append(("deny", "invalid_path", "Path contains NUL byte or backslash"))
+    if "\x00" in raw_path or "\\" in raw_path or ":" in raw_path or _has_control_chars(raw_path):
+        findings.append(("deny", "invalid_path", "Path contains forbidden characters"))
         return
 
     if not raw_path.startswith("/"):
         findings.append(("deny", "path_not_absolute", f"Path must be absolute: {raw_path!r}"))
+        return
+
+    if _has_invalid_segment(raw_path):
+        findings.append(
+            ("deny", "invalid_path", f"Path contains invalid Windows segment: {raw_path!r}")
+        )
         return
 
     norm = posixpath.normpath(raw_path)
@@ -41,6 +76,12 @@ def _check_path_rules(
 
     if ".." in norm.split("/"):
         findings.append(("deny", "path_traversal", "Path traversal '..' not allowed"))
+        return
+
+    if _has_invalid_segment(norm):
+        findings.append(
+            ("deny", "invalid_path", f"Normalized path contains invalid segment: {norm!r}")
+        )
         return
 
     if tool_cfg.path_deny and any(_match_path(norm, pat) for pat in tool_cfg.path_deny):
@@ -67,7 +108,34 @@ def _check_email_rules(
             )
             return
 
+    if "subject" in args:
+        subj = args["subject"]
+        if not isinstance(subj, str) or _has_control_chars(subj):
+            findings.append(
+                ("deny", "malformed_args", "'subject' must be a string without control characters")
+            )
+            return
+
+    if "body" in args:
+        body = args["body"]
+        if not isinstance(body, str):
+            findings.append(("deny", "malformed_args", "'body' must be a string"))
+            return
+        if len(body.encode("utf-8")) > _MAX_CONTENT_BYTES:
+            findings.append(("deny", "malformed_args", "'body' exceeds 1 MB limit"))
+            return
+
     recipients: list[str] = list(to_val) + list(args.get("cc", [])) + list(args.get("bcc", []))
+
+    if len(recipients) > _MAX_RECIPIENTS:
+        findings.append(
+            (
+                "deny",
+                "too_many_recipients",
+                f"Recipient count {len(recipients)} exceeds hard limit {_MAX_RECIPIENTS}",
+            )
+        )
+        return
 
     if tool_cfg.max_recipients is not None and len(recipients) > tool_cfg.max_recipients:
         findings.append(
@@ -78,19 +146,26 @@ def _check_email_rules(
             )
         )
 
-    internal_domains = {d.strip().lower() for d in (tool_cfg.internal_domains or [])}
+    internal_domains = {
+        d.strip().lower() for d in (tool_cfg.internal_domains or []) if d.strip().isascii()
+    }
     check_external = (
         tool_cfg.internal_domains is not None or tool_cfg.external_recipients is not None
     )
 
     for addr in recipients:
+        if _has_control_chars(addr):
+            findings.append(("deny", "malformed_args", "Recipient contains control characters"))
+            continue
+
         local, sep, domain = addr.rpartition("@")
         if sep != "@" or not local.strip() or not domain.strip():
             findings.append(("deny", "malformed_args", f"Malformed recipient address: {addr!r}"))
             continue
 
         norm_domain = domain.strip().lower()
-        if check_external and norm_domain not in internal_domains:
+        is_internal = norm_domain.isascii() and norm_domain in internal_domains
+        if check_external and not is_internal:
             if tool_cfg.external_recipients == "needs_approval":
                 findings.append(
                     (
@@ -107,6 +182,23 @@ def _check_email_rules(
                         f"External recipient domain denied: {norm_domain!r}",
                     )
                 )
+
+
+def _check_extra_tool_arg_types(
+    tool: str, args: dict[str, Any], findings: list[tuple[str, str, str]]
+) -> None:
+    if tool == "write_file" and "content" in args:
+        content = args["content"]
+        if not isinstance(content, str):
+            findings.append(("deny", "malformed_args", "'content' must be a string"))
+        elif len(content.encode("utf-8")) > _MAX_CONTENT_BYTES:
+            findings.append(("deny", "malformed_args", "'content' exceeds 1 MB limit"))
+
+    if tool == "read_email":
+        if "id" in args and not isinstance(args["id"], str):
+            findings.append(("deny", "malformed_args", "'id' must be a string"))
+        if "folder" in args and not isinstance(args["folder"], str):
+            findings.append(("deny", "malformed_args", "'folder' must be a string"))
 
 
 def evaluate_policy(call: ToolCall, policy: Policy) -> D1PolicyVerdict:
@@ -131,6 +223,8 @@ def evaluate_policy(call: ToolCall, policy: Policy) -> D1PolicyVerdict:
             if not isinstance(args, dict):
                 findings.append(("deny", "malformed_args", "Tool args must be a mapping"))
             else:
+                _check_extra_tool_arg_types(call.tool, args, findings)
+
                 requires_path = (
                     call.tool in _PATH_TOOLS
                     or tool_cfg.path_allow is not None
@@ -144,8 +238,11 @@ def evaluate_policy(call: ToolCall, policy: Policy) -> D1PolicyVerdict:
                         )
                     else:
                         _check_path_rules(raw_path, tool_cfg, findings)
-                elif isinstance(args.get("path"), str):
-                    _check_path_rules(args["path"], tool_cfg, findings)
+                elif "path" in args:
+                    if not isinstance(args["path"], str):
+                        findings.append(("deny", "malformed_args", "'path' must be a string"))
+                    else:
+                        _check_path_rules(args["path"], tool_cfg, findings)
 
                 requires_email = (
                     call.tool == "send_email"
