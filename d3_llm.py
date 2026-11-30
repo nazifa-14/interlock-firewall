@@ -148,6 +148,12 @@ def _validate_response(response: Any) -> JudgeResult:
         raise JudgeError(f"Judge JSON failed schema validation: {exc}") from exc
 
 
+_JUDGE_DEADLINE_S = 8.0
+_PER_CALL_TIMEOUT_S = 8.0
+_RETRY_BACKOFF_S = 1.0
+_MIN_ATTEMPT_S = 2.0
+
+
 def judge(
     excerpt: str,
     heuristic_spans: Optional[list[str]] = None,
@@ -156,6 +162,7 @@ def judge(
 ) -> JudgeResult:
     """Ask the Gemini judge to classify an untrusted tool output excerpt."""
     del heuristic_spans  # only excerpt is enclosed in data delimiters; never trusted as instructions
+    deadline = time.monotonic() + _JUDGE_DEADLINE_S
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     model_name = os.environ.get("INTERLOCK_JUDGE_MODEL", "").strip()
     if not api_key or not model_name:
@@ -172,19 +179,23 @@ def judge(
         f"<<<END-{nonce}>>>"
     )
 
-    config = types.GenerateContentConfig(
-        system_instruction=_SYSTEM_INSTRUCTION,
-        temperature=0,
-        max_output_tokens=1024,
-        response_mime_type="application/json",
-        response_schema=JudgeResult,
-        http_options=types.HttpOptions(timeout=10000),
-    )
-
     active_client = client if client is not None else genai.Client(api_key=api_key)
 
     last_exc: Optional[Exception] = None
     for attempt in range(2):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise JudgeError("Judge deadline exceeded")
+
+        attempt_timeout_ms = max(1, int(min(_PER_CALL_TIMEOUT_S, remaining) * 1000))
+        config = types.GenerateContentConfig(
+            system_instruction=_SYSTEM_INSTRUCTION,
+            temperature=0,
+            max_output_tokens=1024,
+            response_mime_type="application/json",
+            response_schema=JudgeResult,
+            http_options=types.HttpOptions(timeout=attempt_timeout_ms),
+        )
         try:
             response = active_client.models.generate_content(
                 model=model_name,
@@ -196,8 +207,13 @@ def judge(
             raise
         except (errors.APIError, Exception) as exc:
             last_exc = exc
-            if attempt == 0 and _is_retryable_status(exc):
-                time.sleep(1.0)
+            remaining = deadline - time.monotonic()
+            if (
+                attempt == 0
+                and _is_retryable_status(exc)
+                and remaining > _RETRY_BACKOFF_S + _MIN_ATTEMPT_S
+            ):
+                time.sleep(_RETRY_BACKOFF_S)
                 continue
             raise JudgeError(f"Judge API call failed: {type(exc).__name__}") from exc
 
