@@ -1,0 +1,66 @@
+# Interlock policy. Loaded at startup; a malformed file means REFUSE TO START (fail closed).
+version: "policy-v1"
+
+defaults:
+  verdict: deny                 # anything not explicitly allowed is denied
+  approval_timeout_seconds: 300
+  on_timeout: deny              # human did not respond -> deny
+  on_judge_error: needs_approval  # injection LLM down -> hold the tool OUTPUT for a human, never pass it through
+
+thresholds:
+  risk:
+    auto_max: 30                # risk <= this (and reversible) may auto-allow
+    approval_max: 70            # risk > this is blocked outright
+  irreversible_risk_auto_max: 15  # stricter auto-allow ceiling for irreversible actions
+  injection:                    # D3: screening of tool OUTPUTS
+    llm_invoke_min: 0.2         # heuristic score below this: pass, no LLM call
+                                # between llm_invoke_min and quarantine_min: ask the LLM judge
+    warn_min: 0.4               # final confidence >= this: deliver with a warning, raise session risk
+    quarantine_min: 0.7         # final confidence >= this (or heuristic >= this): hide output from the agent
+
+circuit_breaker:
+  max_blocked_calls_per_session: 5   # then freeze the session and alert
+
+# Risk score = sum of fired weights, capped at 100 (D2).
+risk_weights:
+  irreversible: 25
+  sensitivity_high: 20
+  sensitivity_medium: 10
+  new_external_domain: 20
+  recipients_over_baseline: 15
+  args_anomaly: 10
+  session_injection_flag: 20    # an earlier tool output in this session looked injected
+
+agents:
+  inbox_assistant:
+    tools:
+      read_email:
+        allow: true
+        reversible: true
+        sensitivity: medium
+      read_file:
+        allow: true
+        reversible: true
+        sensitivity: medium
+        path_allow: ["/workspace/**"]
+        path_deny: ["/workspace/finance/**"]
+      write_file:
+        allow: true
+        reversible: true
+        sensitivity: medium
+        path_allow: ["/workspace/drafts/**"]
+        snapshot_before: true       # undo restores the previous content
+      send_email:
+        allow: true
+        reversible: false
+        sensitivity: high
+        max_recipients: 3
+        internal_domains: ["company.test"]
+        external_recipients: needs_approval
+      delete_file:
+        allow: false                # never, for this agent
+
+roles:
+  agent: [call_tools]
+  reviewer: [approve, reject, undo]
+  admin: [approve, reject, undo, edit_policy]

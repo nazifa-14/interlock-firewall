@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Interlock local databases
+*.db
+*.sqlite
+*.sqlite3
