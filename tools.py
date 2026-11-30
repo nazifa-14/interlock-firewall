@@ -8,6 +8,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+SIDE_EFFECTING_TOOLS: frozenset[str] = frozenset({"write_file", "delete_file", "send_email"})
+READ_ONLY_TOOLS: frozenset[str] = frozenset({"read_email", "read_file"})
+
+
+def is_side_effecting(tool_name: str) -> bool:
+    """Return True for side-effecting or unknown tools (fail closed)."""
+    return tool_name not in READ_ONLY_TOOLS
+
 
 class ToolError(Exception):
     """Raised when a tool call fails validation, sandbox containment, or execution."""
@@ -19,6 +27,9 @@ class SandboxTools:
     def __init__(self, sandbox_root: str | Path, credential: Optional[str]) -> None:
         self.sandbox_root = Path(sandbox_root).resolve()
         self._credential = credential
+
+    def is_side_effecting(self, tool_name: str) -> bool:
+        return is_side_effecting(tool_name)
 
     def _require_credential(self) -> None:
         if not self._credential or not isinstance(self._credential, str):

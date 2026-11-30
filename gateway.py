@@ -5,10 +5,12 @@ import json
 import os
 import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import FastAPI, Header, HTTPException, status
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 
 from ledger import Ledger
 from pipeline import process_call
@@ -20,11 +22,18 @@ from tools import SandboxTools
 class ToolCallRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    session_id: str = Field(min_length=1)
-    task: str
-    tool: str = Field(min_length=1)
+    session_id: StrictStr = Field(min_length=1)
+    task: StrictStr
+    tool: StrictStr = Field(min_length=1)
     args: dict[str, Any] = Field(default_factory=dict)
-    idempotency_key: str = Field(min_length=1)
+    idempotency_key: StrictStr = Field(min_length=1)
+
+    @field_validator("session_id", "idempotency_key", "tool")
+    @classmethod
+    def _reject_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Field must be non-blank")
+        return value
 
 
 def _parse_token_map(raw: Optional[str], env_name: str) -> dict[str, str]:
@@ -57,7 +66,7 @@ def _extract_bearer_token(authorization: Optional[str]) -> str:
 
 
 def create_app() -> FastAPI:
-    """Build the Interlock FastAPI application; raises PolicyError if policy is invalid."""
+    """Build the Interlock FastAPI application; raises on invalid policy or startup config."""
     policy_path = os.environ.get("INTERLOCK_POLICY", "policy.yaml")
     db_path = os.environ.get("INTERLOCK_DB", "interlock.db")
     sandbox_path = os.environ.get("INTERLOCK_SANDBOX", "sandbox")
@@ -70,8 +79,16 @@ def create_app() -> FastAPI:
     tool_credential = os.environ.get("INTERLOCK_TOOL_CREDENTIAL")
 
     policy: Policy = load_policy(policy_path)
+
+    if not tool_credential or not tool_credential.strip():
+        raise RuntimeError("INTERLOCK_TOOL_CREDENTIAL must be set and non-empty")
+
+    sandbox_dir = Path(sandbox_path)
+    if not sandbox_dir.exists() or not sandbox_dir.is_dir():
+        raise RuntimeError(f"Sandbox directory does not exist: {sandbox_dir}")
+
     ledger = Ledger(db_path)
-    tools = SandboxTools(sandbox_path, credential=tool_credential)
+    tools = SandboxTools(sandbox_dir, credential=tool_credential)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -118,7 +135,7 @@ def create_app() -> FastAPI:
     def submit_tool_call(
         body: ToolCallRequest,
         authorization: Optional[str] = Header(default=None),
-    ) -> dict[str, Any]:
+    ) -> Any:
         agent_id = _require_agent(authorization)
         call = ToolCall(
             call_id=f"call_{uuid.uuid4().hex[:12]}",
@@ -128,13 +145,18 @@ def create_app() -> FastAPI:
             args=body.args,
             task=body.task,
         )
-        return process_call(
+        resp = process_call(
             call=call,
             policy=policy,
             ledger=ledger,
             tools=tools,
             idempotency_key=body.idempotency_key,
         )
+        if resp["status"] == "forbidden":
+            return JSONResponse(status_code=status.HTTP_403_FORBIDDEN, content=resp)
+        if resp["status"] == "conflict":
+            return JSONResponse(status_code=status.HTTP_409_CONFLICT, content=resp)
+        return resp
 
     @fastapi_app.get("/v1/calls/{call_id}")
     def get_call_events(

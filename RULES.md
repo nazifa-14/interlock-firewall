@@ -41,6 +41,11 @@ If the spec is ambiguous or seems wrong, STOP and ask. Do not guess or "fix" it.
 8. Approval timeout means deny. Overrides by a reviewer require a written reason.
 9. Fake data and mock tools only. No real accounts, emails or payments.
 10. Never log or commit secrets. `.env` stays out of git.
+11. EDGE CASES. For every function you write, think through: empty or missing input,
+    wrong types (bool, None, nested objects), huge input, unicode and control characters,
+    concurrency (two requests at once), partial failure (crash or timeout mid-call),
+    and Windows path quirks. Add a test for each one that matters. If you cannot
+    handle an edge case safely, fail closed and tell me.
 
 ## Style
 Python 3.11, type hints everywhere, pydantic v2, pure functions where possible,

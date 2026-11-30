@@ -24,6 +24,9 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_call_id ON events (call_id, id);
 CREATE INDEX IF NOT EXISTS idx_events_session_id ON events (session_id, id);
 CREATE INDEX IF NOT EXISTS idx_events_idempotency ON events (session_id, idempotency_key, id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_events_claim_call_received
+    ON events (session_id, idempotency_key)
+    WHERE kind = 'call_received' AND idempotency_key IS NOT NULL;
 
 CREATE TRIGGER IF NOT EXISTS prevent_events_update
 BEFORE UPDATE ON events
@@ -62,12 +65,19 @@ class Ledger:
         self._lock = threading.Lock()
         path_str = str(db_path)
         if path_str != ":memory:":
-            Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+            p = Path(db_path)
+            if p.exists() and p.is_dir():
+                raise OSError(f"Database path is a directory: {p}")
+            p.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(path_str, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
+            self._conn.execute("PRAGMA synchronous = FULL")
             self._conn.executescript(_SCHEMA_SQL)
             self._conn.commit()
+            if path_str != ":memory:":
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._conn.execute("ROLLBACK")
 
     def close(self) -> None:
         with self._lock:
@@ -99,6 +109,50 @@ class Ledger:
                 (row_id,),
             ).fetchone()
         return _row_to_event(row)
+
+    def claim_call_received(
+        self,
+        call_id: str,
+        session_id: str,
+        agent_id: str,
+        payload: dict[str, Any],
+        idempotency_key: Optional[str] = None,
+    ) -> tuple[str, Optional[dict[str, Any]]]:
+        """Atomically verify session ownership and claim (session_id, idempotency_key)."""
+        event_ts = _now_iso()
+        payload_json = json.dumps(payload, allow_nan=False)
+        with self._lock:
+            owner_row = self._conn.execute(
+                """
+                SELECT payload FROM events
+                WHERE session_id = ? AND kind = 'call_received'
+                ORDER BY id ASC LIMIT 1
+                """,
+                (session_id,),
+            ).fetchone()
+            if owner_row is not None:
+                owner_agent = json.loads(owner_row["payload"]).get("agent_id")
+                if owner_agent is not None and owner_agent != agent_id:
+                    return ("wrong_agent", None)
+
+            try:
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO events (ts, kind, call_id, session_id, idempotency_key, payload)
+                    VALUES (?, 'call_received', ?, ?, ?, ?)
+                    """,
+                    (event_ts, call_id, session_id, idempotency_key, payload_json),
+                )
+                self._conn.commit()
+            except sqlite3.IntegrityError:
+                self._conn.rollback()
+                return ("duplicate", None)
+
+            row = self._conn.execute(
+                "SELECT id, ts, kind, call_id, session_id, idempotency_key, payload FROM events WHERE id = ?",
+                (cur.lastrowid,),
+            ).fetchone()
+        return ("claimed", _row_to_event(row))
 
     def events_for_call(self, call_id: str) -> list[dict[str, Any]]:
         with self._lock:
