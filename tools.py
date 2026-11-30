@@ -179,6 +179,36 @@ class SandboxTools:
             "bytes_written": len(content_bytes),
         }
 
+    def restore_snapshot(self, path: str, snapshot_id: str) -> dict[str, Any]:
+        """Restore a file to its pre-write snapshot (or remove it if it did not exist)."""
+        self._require_credential()
+        if not isinstance(snapshot_id, str) or not snapshot_id.strip():
+            raise ToolError("snapshot_id must be a non-empty string")
+        if any(sep in snapshot_id for sep in ("/", "\\", "..")) or _has_control_chars(snapshot_id):
+            raise ToolError("Invalid snapshot_id")
+
+        target = self._resolve_sandbox_path(path)
+        if snapshot_id == "did_not_exist":
+            if target.exists():
+                if not target.is_file():
+                    raise ToolError(f"Target path is not a regular file: {path!r}")
+                target.unlink()
+            return {"path": path, "snapshot_id": snapshot_id, "restored": True}
+
+        snap_file = self.sandbox_root / ".snapshots" / f"{snapshot_id}.json"
+        if not snap_file.is_file():
+            raise ToolError(f"Snapshot not found: {snapshot_id!r}")
+        payload = json.loads(snap_file.read_text(encoding="utf-8"))
+        if payload.get("path") != path or payload.get("existed") is not True:
+            raise ToolError(f"Snapshot {snapshot_id!r} does not match path {path!r}")
+        content = payload.get("content")
+        if not isinstance(content, str):
+            raise ToolError(f"Snapshot {snapshot_id!r} has invalid content")
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        return {"path": path, "snapshot_id": snapshot_id, "restored": True}
+
     def delete_file(self, path: str) -> dict[str, Any]:
         self._require_credential()
         target = self._resolve_sandbox_path(path)

@@ -193,6 +193,17 @@ class Ledger:
             ).fetchall()
         return [_row_to_event(r) for r in rows]
 
+    def all_events(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, ts, kind, call_id, session_id, idempotency_key, payload
+                FROM events
+                ORDER BY id ASC
+                """
+            ).fetchall()
+        return [_row_to_event(r) for r in rows]
+
     def derive_session_context(self, session_id: str) -> SessionContext:
         """Derive session state purely from immutable ledger events."""
         events = self.session_events(session_id)
