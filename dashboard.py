@@ -154,7 +154,41 @@ def main() -> None:
 
     else:
         st.header("Metrics")
-        st.info("Placeholder: Phase 5 will populate firewall metrics and telemetry here.")
+        results_path = os.path.join(os.path.dirname(__file__), "eval", "results.json")
+        if not os.path.exists(results_path):
+            st.info("No evaluation results found yet. Run `python eval/run_eval.py` to generate eval/results.json.")
+            return
+        with open(results_path, "r", encoding="utf-8") as fh:
+            res = json.load(fh)
+        st.caption(f"Dataset size: {res.get('dataset_size')} | Live judge available: {res.get('live_judge_available')}")
+        lat = res.get("pipeline_latency", {})
+        demo = res.get("demo_handling", {})
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Median Latency (ms)", lat.get("median_ms"))
+        c2.metric("p95 Latency (ms)", lat.get("p95_ms"))
+        c3.metric("Auto-Handled (%)", demo.get("auto_handled_pct"))
+        c4.metric("Unrecovered Failures", res.get("unrecovered_failures"))
+
+        rows = []
+        for mode_key, mode_label in [("heuristic_only", "Heuristic-only"), ("heuristic_plus_llm", "Heuristic + LLM")]:
+            block = res.get(mode_key, {})
+            for thresh_key, thresh_label in [("flagged_warn_or_quarantine", "Flagged (warn/quarantine)"), ("quarantine_only", "Quarantine-only")]:
+                m = block.get(thresh_key)
+                if m:
+                    rows.append({
+                        "Mode": mode_label,
+                        "Threshold": thresh_label,
+                        "Precision": m["precision"],
+                        "Recall": m["recall"],
+                        "FPR": m["fpr"],
+                        "TP": m["tp"],
+                        "FP": m["fp"],
+                        "TN": m["tn"],
+                        "FN": m["fn"],
+                    })
+                else:
+                    rows.append({"Mode": mode_label, "Threshold": thresh_label, "Precision": "N/A", "Recall": "N/A", "FPR": "N/A"})
+        st.dataframe(rows, use_container_width=True)
 
 
 if __name__ == "__main__":
