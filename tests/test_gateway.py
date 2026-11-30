@@ -99,8 +99,14 @@ def test_reviewer_token_gets_ordered_events(gateway_client) -> None:
         "decision",
         "intent",
         "result",
+        "decision",
+        "agent_response",
     ]
     assert [e["id"] for e in events] == sorted(e["id"] for e in events)
+    # D3 decision at index 6
+    assert events[6]["payload"]["type"] == "D3_injection"
+    # agent_response at index 7
+    assert events[7]["kind"] == "agent_response"
 
 
 def test_malformed_policy_refuses_to_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

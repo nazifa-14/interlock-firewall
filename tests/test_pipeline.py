@@ -67,12 +67,22 @@ def test_benign_read_file_events_in_order_and_executed(env) -> None:
         "decision",
         "intent",
         "result",
+        "decision",
+        "agent_response",
     ]
     assert [e["payload"]["type"] for e in events[1:4]] == [
         "D1_policy",
         "D2_risk",
         "D4_route",
     ]
+    # D3 decision at index 6
+    assert events[6]["payload"]["type"] == "D3_injection"
+    assert events[6]["payload"]["action"] == "pass"
+    # agent_response at index 7 equals the response returned to the caller
+    assert events[7]["payload"] == resp
+    # No session_flag for a clean pass
+    flags = [e for e in ledger.session_events("s-1") if e["kind"] == "session_flag"]
+    assert flags == []
 
 
 def test_delete_file_blocked_no_intent_tool_not_run(env) -> None:

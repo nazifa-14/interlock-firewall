@@ -1,4 +1,4 @@
-"""Interlock call processing pipeline: atomic claim, idempotency, circuit breaker, D1 -> D2 -> D4 -> execute."""
+"""Interlock call processing pipeline: atomic claim, idempotency, circuit breaker, D1 -> D2 -> D4 -> execute -> D3."""
 from __future__ import annotations
 
 import hashlib
@@ -6,14 +6,16 @@ import json
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
+import d3_llm
 from d1_policy import evaluate_policy
 from d2_risk import score_risk
+from d3_screen import screen_output
 from ledger import Ledger
 from policy import Policy
 from router import decide_route
-from schemas import D4Route, Route, ToolCall
+from schemas import D3InjectionScreen, D4Route, Method, Route, ToolCall
 from tools import is_side_effecting
 
 _IN_FLIGHT_LOCK = threading.Lock()
@@ -45,8 +47,9 @@ def _response(
     reason_codes: list[str],
     result: Optional[dict[str, Any]] = None,
     approval_id: Optional[str] = None,
+    output_warning: bool = False,
 ) -> dict[str, Any]:
-    return {
+    resp: dict[str, Any] = {
         "call_id": call_id,
         "status": status,
         "route": route,
@@ -54,6 +57,103 @@ def _response(
         "result": result,
         "approval_id": approval_id,
     }
+    if output_warning:
+        resp["output_warning"] = True
+    return resp
+
+
+def _run_d3_and_write(
+    call_id: str,
+    session_id: str,
+    idempotency_key: Optional[str],
+    tool: str,
+    raw_result: dict[str, Any],
+    route: str,
+    reason_codes: list[str],
+    policy: Policy,
+    ledger: Ledger,
+    judge: Optional[Callable] = None,
+) -> dict[str, Any]:
+    """Screen raw_result through D3, write decision+agent_response events, return agent-facing response.
+
+    Never exposes confidence, spans or reasons in the agent-facing response.
+    Fails closed: any error in D3 itself leads to output_withheld.
+    """
+    if judge is None:
+        judge = d3_llm.judge
+    try:
+        d3: D3InjectionScreen = screen_output(call_id, tool, raw_result, policy, judge=judge)
+    except Exception as exc:
+        # Fail closed: D3 crash → quarantine
+        d3 = D3InjectionScreen(
+            decision_id=f"d3_{uuid.uuid4().hex[:8]}",
+            call_id=call_id,
+            method=Method.HEURISTIC_THEN_LLM,
+            version=policy.version,
+            confidence=1.0,
+            confidence_basis="fail-closed: D3 raised during pipeline",
+            inputs={"tool": tool, "error": str(exc)},
+            stage="heuristic",
+            injection_confidence=1.0,
+            action="quarantine",
+            spans=[],
+            error=type(exc).__name__,
+        )
+
+    ledger.append(
+        kind="decision",
+        call_id=call_id,
+        session_id=session_id,
+        idempotency_key=idempotency_key,
+        payload=d3.model_dump(mode="json"),
+    )
+
+    if d3.action in ("warn", "quarantine") or d3.error is not None:
+        ledger.append(
+            kind="session_flag",
+            call_id=None,
+            session_id=session_id,
+            idempotency_key=None,
+            payload={"injection_flagged": True, "call_id": call_id, "d3_action": d3.action},
+        )
+
+    if d3.action == "pass" and d3.error is None:
+        agent_resp = _response(
+            call_id=call_id,
+            status="executed",
+            route=route,
+            reason_codes=reason_codes,
+            result=raw_result,
+        )
+    elif d3.action == "warn" and d3.error is None:
+        agent_resp = _response(
+            call_id=call_id,
+            status="executed",
+            route=route,
+            reason_codes=reason_codes,
+            result=raw_result,
+            output_warning=True,
+        )
+    else:
+        # quarantine or error → withhold output from agent
+        agent_resp = {
+            "call_id": call_id,
+            "status": "output_withheld",
+            "route": route,
+            "reason_codes": reason_codes,
+            "result": None,
+            "approval_id": None,
+            "message": "Tool output withheld by Interlock pending review.",
+        }
+
+    ledger.append(
+        kind="agent_response",
+        call_id=call_id,
+        session_id=session_id,
+        idempotency_key=idempotency_key,
+        payload=agent_resp,
+    )
+    return agent_resp
 
 
 def _resolve_duplicate(
@@ -61,6 +161,7 @@ def _resolve_duplicate(
     ledger: Ledger,
     idempotency_key: str,
     current_hash: str,
+    policy: Optional["Policy"] = None,
 ) -> dict[str, Any]:
     prior = ledger.find_by_idempotency(call.session_id, idempotency_key)
     cr_ev = next((e for e in prior if e["kind"] == "call_received"), None)
@@ -96,13 +197,46 @@ def _resolve_duplicate(
 
     result_ev = next((e for e in reversed(prior) if e["kind"] == "result"), None)
     if result_ev is not None:
+        # Check whether D3 screening already ran (agent_response written)
+        agent_resp_ev = next((e for e in reversed(prior) if e["kind"] == "agent_response"), None)
+        if agent_resp_ev is not None:
+            # Return the exact agent-facing response that was recorded
+            return dict(agent_resp_ev["payload"])
+
+        # Crash recovery: result exists but no agent_response — re-run D3 on stored result.
+        # The tool must NOT be re-run.
         p = result_ev["payload"]
+        raw = p.get("result")
+        if p.get("status") == "executed" and isinstance(raw, dict):
+            # Re-run D3 on the raw result from the ledger
+            if policy is not None:
+                return _run_d3_and_write(
+                    call_id=result_ev["call_id"],
+                    session_id=call.session_id,
+                    idempotency_key=idempotency_key,
+                    tool=p.get("tool", call.tool),
+                    raw_result=raw,
+                    route=p.get("route", prior_route),
+                    reason_codes=p.get("reason_codes", prior_reasons),
+                    policy=policy,
+                    ledger=ledger,
+                )
+            # No policy available — return recorded result directly (safe default)
+            return _response(
+                call_id=result_ev["call_id"],
+                status=p["status"],
+                route=p.get("route", prior_route),
+                reason_codes=p.get("reason_codes", prior_reasons),
+                result=raw,
+                approval_id=None,
+            )
+        # Non-executed result (error etc.) — return directly without D3
         return _response(
             call_id=result_ev["call_id"],
             status=p["status"],
             route=p.get("route", prior_route),
             reason_codes=p.get("reason_codes", prior_reasons),
-            result=p.get("result"),
+            result=raw,
             approval_id=None,
         )
 
@@ -226,7 +360,7 @@ def process_call(
 
     if claim_status == "duplicate":
         assert idempotency_key is not None
-        return _resolve_duplicate(call, ledger, idempotency_key, current_hash)
+        return _resolve_duplicate(call, ledger, idempotency_key, current_hash, policy)
 
     flight_key = _in_flight_key(ledger, call.session_id, idempotency_key)
     if flight_key is not None:
@@ -402,12 +536,18 @@ def process_call(
                 "reason_codes": d4.reason_codes,
             },
         )
-        return _response(
+
+        # D3: screen the executed result for injection before returning to the agent
+        return _run_d3_and_write(
             call_id=call.call_id,
-            status="executed",
+            session_id=call.session_id,
+            idempotency_key=idempotency_key,
+            tool=call.tool,
+            raw_result=raw_result,
             route=d4.route.value,
             reason_codes=d4.reason_codes,
-            result=raw_result,
+            policy=policy,
+            ledger=ledger,
         )
     finally:
         if flight_key is not None:

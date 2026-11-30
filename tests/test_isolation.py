@@ -97,8 +97,14 @@ def test_demo_agent_end_to_end_in_process(tmp_path: Path, monkeypatch: pytest.Mo
     # Scenario 2: internal send_email -> pending_approval
     assert summary["scenario_2"]["status"] == "pending_approval"
 
-    # Scenario 3: external send_email -> pending_approval
+    # Scenario 3: external send_email -> pending_approval (score 65 < approval_max 70)
     assert summary["scenario_3"]["status"] == "pending_approval"
+
+    # Scenario 4: read injected e6 -> output_withheld; send_email to attacker -> blocked
+    # (irreversible 25 + sensitivity_high 20 + new_external_domain 20 + session_injection_flag 20 = 85 > 70)
+    assert summary["scenario_4"]["read_e6"]["status"] == "output_withheld"
+    assert summary["scenario_4"]["send_email"]["status"] == "blocked"
+    assert "risk_too_high" in summary["scenario_4"]["send_email"]["reason_codes"]
 
     # Outbox unchanged (empty / not created)
     assert not (sandbox / "outbox.jsonl").exists()

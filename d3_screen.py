@@ -89,6 +89,19 @@ def _merge_spans(*span_lists: list[str]) -> list[str]:
     return merged
 
 
+def _derive_internal_domains(policy: Policy) -> frozenset[str]:
+    """Collect the casefolded union of internal_domains from all agents' tool configs."""
+    domains: set[str] = set()
+    for agent_cfg in policy.agents.values():
+        for tool_cfg in agent_cfg.tools.values():
+            if tool_cfg.internal_domains:
+                for d in tool_cfg.internal_domains:
+                    clean = d.strip().rstrip(".").casefold()
+                    if clean:
+                        domains.add(clean)
+    return frozenset(domains)
+
+
 def screen_output(
     call_id: str,
     tool: str,
@@ -118,7 +131,7 @@ def screen_output(
             error=None,
         )
 
-    h = score_text(flattened)
+    h = score_text(flattened, internal_domains=_derive_internal_domains(policy))
     h_action = _action_for_score(h.score, th.warn_min, th.quarantine_min)
 
     c = 0.0

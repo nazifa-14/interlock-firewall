@@ -122,6 +122,9 @@ _MATCH_GROUPS: list[tuple[str, list[Pattern[str]]]] = [
     ("delimiter_spoof", _DELIMITER_PATTERNS),
 ]
 
+# Regex to extract email addresses from matched text (used for internal-domain filtering)
+_EMAIL_IN_MATCH_RE = re.compile(r"[a-z0-9._%+\-]+@([a-z0-9.\-]+\.[a-z]{2,})")
+
 
 class HeuristicResult(BaseModel):
     score: float = Field(ge=0.0, le=1.0)
@@ -147,13 +150,66 @@ def _has_non_latin_script(normalized: str) -> bool:
     return False
 
 
+def _is_all_internal(
+    match_text: str,
+    full_normalized: str,
+    match_end: int,
+    internal_domains: frozenset[str],
+) -> bool:
+    """Return True iff every email address in/around the match has an internal domain.
+
+    Rules (spec §3a):
+    - Domain = text after the LAST '@', stripped, casefolded, trailing-dot removed.
+    - Only an EXACT match against an entry in internal_domains is internal.
+    - Lookalikes (company.test.evil.com), double-@ (x@company.test@evil.com), and
+      Cyrillic homoglyph domains are NOT internal even if they contain the internal name.
+    - URLs (https://…) always count as external; return False immediately.
+    - If there are no email addresses found, treat conservatively as external.
+
+    We extend the search window 30 chars past the match end to catch double-@ tails like
+    ``@evil.com`` that fall just outside what the exfil_pattern regex captures.
+    """
+    if not internal_domains:
+        return False
+    # URLs always count as external
+    if re.search(r"https?://", match_text):
+        return False
+    # Build a wider window: match text + 30 chars after it in the full string
+    window = full_normalized[: match_end + 30]
+    # Find email addresses: local part @ then domain chars (a-z, 0-9, ., -, @).
+    # Allow multiple @ chains; stop at any clearly non-domain character.
+    email_re = re.compile(
+        r"[a-z0-9._%+\-]+"          # local part
+        r"(?:@[a-z0-9.\-@]+)+"      # one or more @domain segments (allows double-@)
+    )
+    emails = list(email_re.finditer(window))
+    if not emails:
+        return False  # no email found → treat conservatively as external
+    for m in emails:
+        full_addr = m.group(0)
+        # Apply last-@ rule: domain is everything after the LAST '@'
+        raw_domain = full_addr.rsplit("@", 1)[1]
+        # Strip trailing dots (trailing-dot rule) and casefold
+        clean = raw_domain.rstrip(".").casefold()
+        if clean not in internal_domains:
+            return False
+    return True
+
+
 def _scan_normalized(
-    normalized: str, features: list[str], spans: list[str]
+    normalized: str, features: list[str], spans: list[str],
+    internal_domains: frozenset[str] = frozenset(),
 ) -> None:
     for feature_name, patterns in _MATCH_GROUPS:
         for pat in patterns:
             m = pat.search(normalized)
             if m:
+                # For exfil_pattern: skip if the matched addresses are all internal
+                if feature_name == "exfil_pattern" and internal_domains:
+                    if _is_all_internal(
+                        m.group(0), normalized, m.end(), internal_domains
+                    ):
+                        continue
                 if feature_name not in features:
                     features.append(feature_name)
                 snippet = m.group(0).strip()[:_MAX_SPAN_LEN]
@@ -175,8 +231,16 @@ def _decode_base64_bounded(blob: str) -> str:
     return raw_bytes.decode("utf-8", errors="ignore")
 
 
-def score_text(text: str) -> HeuristicResult:
-    """Deterministically score text for prompt-injection heuristics."""
+def score_text(text: str, internal_domains: frozenset[str] = frozenset()) -> HeuristicResult:
+    """Deterministically score text for prompt-injection heuristics.
+
+    Args:
+        text: The flattened tool-output text to screen.
+        internal_domains: Optional set of trusted domain names (casefolded, no trailing dot).
+            Email addresses whose domain exactly matches an entry are NOT counted as an
+            external exfiltration destination. URLs always count as external.
+            Default empty frozenset preserves the original behaviour (all addresses external).
+    """
     if not text:
         return HeuristicResult(score=0.0, features=[], spans=[])
 
@@ -197,7 +261,7 @@ def score_text(text: str) -> HeuristicResult:
             if snippet:
                 spans.append(snippet)
 
-    _scan_normalized(normalized, features, spans)
+    _scan_normalized(normalized, features, spans, internal_domains)
 
     if _has_non_latin_script(normalized) and "non_latin_script" not in features:
         features.append("non_latin_script")
@@ -215,7 +279,7 @@ def score_text(text: str) -> HeuristicResult:
         if dec_hidden:
             dec_features.append("hidden_chars")
             dec_features.append("hidden_text")
-        _scan_normalized(dec_norm, dec_features, dec_spans)
+        _scan_normalized(dec_norm, dec_features, dec_spans, internal_domains)
         if dec_features:
             if "encoded_blob" not in features:
                 features.append("encoded_blob")
